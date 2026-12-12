@@ -181,22 +181,26 @@ describe("Property 4: registration frame reflects exactly the enabled set", () =
             `listed tool '${descriptor.id}' description must be non-empty`
           );
           assert.ok(
-            descriptor.inputSchema !== null &&
-              typeof descriptor.inputSchema === "object" &&
-              !Array.isArray(descriptor.inputSchema),
+            descriptor.input_schema !== null &&
+              typeof descriptor.input_schema === "object" &&
+              !Array.isArray(descriptor.input_schema),
             `listed tool '${descriptor.id}' must carry a present input schema`
           );
 
           const def = registry.get(descriptor.id);
           assert.ok(def !== undefined, `listed tool '${descriptor.id}' must exist in registry`);
           assert.strictEqual(descriptor.description, def.description);
-          assert.deepStrictEqual(descriptor.inputSchema, def.inputSchema);
+          assert.deepStrictEqual(descriptor.input_schema, def.inputSchema);
         }
 
-        // sendRegistration transmits exactly this frame when the socket is open (R2.1/2.2).
+        // sendRegistration transmits the built-in group, then the (empty) MCP group, when
+        // the socket is open (R2.1/2.2). The MCP group is always sent so a removed server
+        // disappears from the engine.
         host.sendRegistration();
-        assert.strictEqual(transport.sent.length, 1, "one registration frame must be sent");
+        assert.strictEqual(transport.sent.length, 2, "built-in and MCP group frames must be sent");
         assert.deepStrictEqual(transport.sent[0], frame);
+        assert.strictEqual((transport.sent[1] as ToolRegisterFrame).data.group, "vscode_mcp");
+        assert.deepStrictEqual((transport.sent[1] as ToolRegisterFrame).data.tools, []);
       })
     );
   });

@@ -197,16 +197,33 @@ export interface CodingTool {
 // WebSocket frames (layered on the existing WSFrame envelope)
 // -----------------------------------------------------------------------------
 
+/**
+ * How the engine classifies what a client tool does; it drives the engine's approval
+ * settings (`execute` counts as an update there).
+ */
+export type ToolOperation = "read" | "create" | "update" | "delete" | "execute";
+
 /** Descriptor for a single tool advertised in a registration frame. */
 export interface RegisteredToolDescriptor {
+  /** Wire id: `^[A-Za-z][A-Za-z0-9_.\-]{0,63}$` (the engine rejects the whole group otherwise). */
   readonly id: string;
   readonly description: string;
-  readonly inputSchema: JSONSchema;
+  /** JSON Schema for the arguments; must be `type: "object"`. */
+  readonly input_schema: JSONSchema;
+  readonly operation: ToolOperation;
+  readonly read_only: boolean;
 }
 
-/** Payload of a `tool.register` frame (ext→engine). */
+/**
+ * Payload of a `tool.register` frame (ext→engine): one tool *group*. The engine offers
+ * the tools to the agent as `<group>__<id>`, on any chat turn from any connected client.
+ * Registering a group again replaces it; an empty `tools` list removes it.
+ */
 export interface ToolRegisterData {
-  /** The complete set of enabled tools; empty when none is enabled (Requirement 2.5). */
+  /** Group name: `^[a-z][a-z0-9_]{0,31}$`. */
+  readonly group: string;
+  /** Human-facing group title shown in the engine's tool settings. */
+  readonly title: string;
   readonly tools: RegisteredToolDescriptor[];
 }
 
@@ -227,8 +244,9 @@ export interface ToolCallData {
 }
 
 /**
- * `tool.call` frame received from the engine. `id` is the correlation identifier
- * echoed back on the corresponding `tool.result` (Requirement 3.2, 3.8, 3.9).
+ * Internal call shape handed to {@link ToolHost.handleCall}. `id` is the correlation
+ * identifier echoed back on the result (Requirement 3.2, 3.8, 3.9). On the wire the
+ * engine sends {@link ClientToolRequestFrame}; the host converts it to this shape.
  */
 export interface ToolCallFrame extends WSFrame<ToolCallData> {
   type: "tool.call";
@@ -237,8 +255,9 @@ export interface ToolCallFrame extends WSFrame<ToolCallData> {
 }
 
 /**
- * `tool.result` frame returned to the engine, carrying the originating correlation
- * identifier and the tool result (Requirement 3.2, 3.9).
+ * `tool.result` frame carrying the originating correlation identifier and the tool
+ * result (Requirement 3.2, 3.9). Used for internal calls; engine requests are answered
+ * with {@link ClientToolResultFrame}.
  */
 export interface ToolResultFrame extends WSFrame<ToolResult> {
   v: number;
@@ -247,6 +266,39 @@ export interface ToolResultFrame extends WSFrame<ToolResult> {
   data: ToolResult;
 }
 
+/** Payload of a `client.tool.request` frame (engine→ext). */
+export interface ClientToolRequestData {
+  /** Correlates the reply; echoed in `client.tool.result`. */
+  readonly request_id: string;
+  /** The tool's wire id (the id it was registered with). */
+  readonly tool_name: string;
+  /** The tool group it was registered under. */
+  readonly group?: string;
+  readonly arguments?: unknown;
+}
+
+/**
+ * `client.tool.request` frame: the agent calls one of this client's tools. The frame
+ * `id` is the chat turn id, which the reply must echo.
+ */
+export interface ClientToolRequestFrame extends WSFrame<ClientToolRequestData> {
+  type: "client.tool.request";
+  id: string;
+  data: ClientToolRequestData;
+}
+
+/** Payload of a `client.tool.result` frame (ext→engine). */
+export type ClientToolResultData =
+  | { readonly request_id: string; readonly ok: true; readonly result: unknown }
+  | { readonly request_id: string; readonly ok: false; readonly error: string };
+
+/** `client.tool.result` frame answering a {@link ClientToolRequestFrame}. */
+export interface ClientToolResultFrame extends WSFrame<ClientToolResultData> {
+  v: number;
+  type: "client.tool.result";
+  id: string;
+  data: ClientToolResultData;
+}
 /** Payload of a `profile.set` frame (ext→engine). */
 export interface ProfileSetData {
   readonly profile: ExecutionProfile;
@@ -270,6 +322,8 @@ export interface ProfileSetFrame extends WSFrame<ProfileSetData> {
 export interface ClientHelloData {
   /** Previously-assigned Client_ID to re-present on reconnect, if any. */
   readonly clientId?: string;
+  /** Name this client is listed under in the engine (e.g. `VS Code (my-project)`). */
+  readonly clientName?: string;
 }
 
 /**

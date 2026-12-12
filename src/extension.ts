@@ -25,6 +25,7 @@ import * as fs from "fs";
 import * as path from "path";
 
 import { EngineClient } from "./engine/client";
+import { EngineApprovalBridge, EngineApprovalLedger } from "./engine/approvalBridge";
 import { ChatPanel, type FileChangeActions } from "./panel/chatPanel";
 import { ToolsPanel } from "./panel/toolsPanel";
 import { SettingsView } from "./panel/settingsView";
@@ -116,6 +117,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   client = new EngineClient();
   const engine = client;
   engine.setClientVersion(String(context.extension.packageJSON?.version ?? ""));
+  // Several IDE windows can be connected at once; name this one after its folder so the
+  // engine's client list (and the agent) can tell them apart.
+  const folderName = vscode.workspace.workspaceFolders?.[0]?.name;
+  engine.setClientName(folderName ? `VS Code (${folderName})` : "VS Code");
 
   // When the window has no folder open, tools fall back to a user-chosen working
   // directory persisted in globalState (see `subconscious.setWorkingDirectory`).
@@ -174,6 +179,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // the pending in-chat confirmation promise.
   chat.confirmationResponseHandler = (requestId, outcome) =>
     confirmationUi.handleConfirmationResponse(requestId, outcome);
+
+  // The engine owns tool approvals for every client: when a turn this window drives needs
+  // a human decision it sends `tool.approval.request`, which is answered from the same
+  // in-chat card. An approval given there also covers the local terminal check, so the
+  // user is not asked twice for the command they just approved.
+  const approvalLedger = new EngineApprovalLedger();
+  approvalManager.setEngineApproval((toolId, input) => approvalLedger.consume(toolId, input));
+  const approvalBridge = new EngineApprovalBridge({
+    confirm: (prompt) => confirmationUi.confirm(prompt),
+    respond: (turnId, approvalId, decision) =>
+      engine.sendApprovalResponse(turnId, approvalId, decision),
+    ledger: approvalLedger,
+  });
+  chat.engineApprovalHandler = (frame) => void approvalBridge.handleRequest(frame);
 
   // The terminal per-segment trust list (Requirement 10.5, 10.6) is backed by the
   // `subconscious.trustedCommands` / `subconscious.commandDenylist` settings.json
@@ -741,7 +760,18 @@ async function connect(c: EngineClient): Promise<void> {
       () => c.connect(),
     );
   } catch (err: any) {
-    vscode.window.showErrorMessage(`Subconscious: ${err?.message ?? err}`);
+    // The extension starts with the IDE, so a missing engine is routine, not an error
+    // worth a dialog on every window: say so once, quietly, and keep looking for it in
+    // the background so the agent's tools appear as soon as an engine is running.
+    void vscode.window.showWarningMessage(
+      `Subconscious: ${err?.message ?? err} It will keep trying in the background.`,
+      "Retry Now",
+    ).then((choice) => {
+      if (choice === "Retry Now") {
+        void connect(c);
+      }
+    });
+    c.retryInBackground();
   }
 }
 

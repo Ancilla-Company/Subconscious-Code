@@ -12,8 +12,13 @@ See [`project_spec.md`](./project_spec.md) for the full design.
 - The engine runs as a local daemon and exposes a loopback-only REST + WebSocket API.
 - On startup the engine writes `runtime.json` (port + session token) into its data
   directory. This extension discovers the engine from that file.
-- If the engine isn't running, the extension starts it (`subconscious engine`) when
-  `subconscious.autoStartEngine` is enabled.
+- The extension activates when the IDE finishes starting, so the engine can use this window
+  at any time. If the engine isn't running it is started the way the desktop app does it
+  (`subconscious start --detached`, the tray service) when `subconscious.autoStartEngine` is
+  enabled. If it can't be started the extension keeps looking for it in the background.
+- This window registers its coding tools with the engine (`vscode__*`, plus `vscode_mcp__*`
+  for MCP servers). The agent can call them from a chat on any connected client, such as a
+  phone, and tool approvals are decided by the engine.
 - Chat data is read and written through the engine; the agent loop runs in the engine.
 
 ## Develop

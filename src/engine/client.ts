@@ -6,7 +6,7 @@ import {
   AccountSession, HiveSnapshot,
 } from "./types";
 import type {
-  ToolCallFrame,
+  ClientToolRequestFrame,
   ProfileSetFrame,
   ClientHelloFrame,
   ClientHelloAckFrame,
@@ -14,9 +14,13 @@ import type {
 } from "../tools/types";
 import type { ExecutionProfile } from "../env/types";
 import { discoverEngine } from "./discovery";
+import { buildFileContext } from "./fileContext";
 
 /** Wire-envelope version stamped on outgoing frames the client originates. */
 const FRAME_VERSION = 1;
+
+/** Delays between passive reconnect attempts; the last one repeats. */
+const RECONNECT_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
 
 /**
  * The minimal surface of the `ToolHost` that {@link EngineClient} routes tool RPC to.
@@ -25,8 +29,11 @@ const FRAME_VERSION = 1;
  * real host, which already exposes `handleCall` and `sendRegistration`.
  */
 export interface ToolCallRouter {
-  /** Handle an inbound `tool.call` frame (never throws; replies with a `tool.result`). */
-  handleCall(frame: ToolCallFrame): void | Promise<void>;
+  /**
+   * Handle an inbound `client.tool.request` frame (never throws; replies with a
+   * `client.tool.result` on the same turn id).
+   */
+  handleRequest(frame: ClientToolRequestFrame): void | Promise<void>;
   /** Build and send the current `tool.register` frame (skips when the socket is closed). */
   sendRegistration(): void;
 }
@@ -93,6 +100,8 @@ export class EngineClient extends EventEmitter {
   };
   private ws?: WebSocket;
   private closing = false;
+  /** Consecutive failed reconnects, for backoff; reset by a completed handshake. */
+  private reconnectAttempt = 0;
   /** Pending auto-reconnect; cancelled by {@link dispose} and by an explicit {@link connect}. */
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   /** Sockets closed on purpose by {@link dispose}; their close event never triggers a reconnect. */
@@ -120,6 +129,15 @@ export class EngineClient extends EventEmitter {
     this.identity = { ...this.identity, version };
   }
 
+  /**
+   * Set the name this client is listed under in the engine (tray menu, the agent's
+   * list of connected clients), e.g. `VS Code (my-project)` so several windows can be
+   * told apart.
+   */
+  setClientName(name: string): void {
+    this.identity = { ...this.identity, name };
+  }
+
   /** Version of the connected engine (from its `runtime.json`), if known. */
   get engineVersion(): string | undefined {
     return this.info?.version;
@@ -132,11 +150,16 @@ export class EngineClient extends EventEmitter {
     return `http://${this.info.host}:${this.info.port}/api/v1`;
   }
 
-  /** Discover (and optionally start) the engine, then open the WebSocket. */
-  async connect(): Promise<void> {
+  /**
+   * Discover the engine, then open the WebSocket. With `autoStart` (the default) a
+   * missing engine is started, subject to the `subconscious.autoStartEngine` setting;
+   * automatic reconnects pass `false`, so an engine the user quit is not restarted
+   * behind their back.
+   */
+  async connect(autoStart = true): Promise<void> {
     this.closing = false;
     this.clearReconnectTimer();
-    this.info = await discoverEngine();
+    this.info = await discoverEngine({ autoStart });
     try {
       await this.openSocket();
     } catch (err) {
@@ -204,18 +227,20 @@ export class EngineClient extends EventEmitter {
           void this.clientIdStore
             ?.saveClientId(outcome.clientId)
             .catch(() => undefined);
+          this.reconnectAttempt = 0;
           this.emit("status", "connected");
           this.onConnected();
           resolve();
           return;
         }
 
-        // Route engine→ext tool-callback RPC to the attached ToolHost (R3.1). The
-        // frame is still emitted as an "event" for observers; no UI listener acts on
-        // `tool.call`, so this is side-effect free for the chat view.
-        if (frame.type === "tool.call" && this.toolHost !== undefined) {
+        // Route engine→ext tool requests to the attached ToolHost (R3.1). The agent
+        // may call this client's tools from any chat turn on any connected client, so
+        // requests are not tied to a thread this window has open. The frame is still
+        // emitted as an "event" for observers; no UI listener acts on it.
+        if (frame.type === "client.tool.request" && this.toolHost !== undefined) {
           void Promise.resolve(
-            this.toolHost.handleCall(frame as ToolCallFrame),
+            this.toolHost.handleRequest(frame as ClientToolRequestFrame),
           ).catch(() => undefined);
         }
         this.emit("event", frame);
@@ -232,12 +257,7 @@ export class EngineClient extends EventEmitter {
         // `retired` covers the window between dispose() and the next connect() finishing
         // discovery (this.ws is unset, closing already false again).
         if (!this.closing && !this.retired.has(ws)) {
-          // Best-effort reconnect after a short delay.
-          this.clearReconnectTimer();
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = undefined;
-            void this.connect().catch(() => undefined);
-          }, 2000);
+          this.scheduleReconnect();
         }
       });
     });
@@ -269,9 +289,38 @@ export class EngineClient extends EventEmitter {
     const frame: ClientHelloFrame = {
       v: FRAME_VERSION,
       type: "client.hello",
-      data: requestedId !== undefined ? { clientId: requestedId } : {},
+      data: {
+        clientName: this.identity.name,
+        ...(requestedId !== undefined ? { clientId: requestedId } : {}),
+      },
     };
     this.send(frame);
+  }
+
+  /**
+   * Keep trying to reach the engine in the background, without starting one. Used when
+   * the first connection at IDE startup fails (the engine is not installed yet, or the
+   * user starts it later): the extension then connects as soon as an engine appears.
+   */
+  retryInBackground(): void {
+    if (!this.closing) {
+      this.scheduleReconnect();
+    }
+  }
+
+  /** Arm one passive reconnect attempt, backing off while the engine stays away. */
+  private scheduleReconnect(): void {
+    this.clearReconnectTimer();
+    const delay = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      this.connect(false).catch(() => {
+        if (!this.closing) {
+          this.scheduleReconnect();
+        }
+      });
+    }, delay);
   }
 
   private clearReconnectTimer(): void {
@@ -469,12 +518,12 @@ export class EngineClient extends EventEmitter {
   ): string {
     const id = randomUUID();
     const data: Record<string, unknown> = { thread_uuid: threadUuid, content };
-    // Resolved "#" mention context travels in its own field, NOT inlined into
-    // `content`: the engine prompts the model with context + content but persists
-    // only `content`, so the chat transcript shows what the user typed instead of
-    // the full inlined contents of every attached file.
-    if (contextBlocks !== undefined && contextBlocks.length > 0) {
-      data.context_blocks = [...contextBlocks];
+    // Resolved "#" mention context travels in the engine's `file_context` field, NOT
+    // inlined into `content`: the engine prompts the model with the context but
+    // persists only `content`, so the chat transcript shows what the user typed.
+    const fileContext = buildFileContext(contextBlocks);
+    if (fileContext !== undefined) {
+      data.file_context = fileContext;
     }
     const effectiveModelId = modelId ?? this.defaultModelProvider?.() ?? undefined;
     if (effectiveModelId) {
@@ -493,6 +542,23 @@ export class EngineClient extends EventEmitter {
    * @param turnId The `chat.send` correlation id to stop; when omitted the engine
    *               stops every turn currently running on this connection.
    */
+  /**
+   * Answer a `tool.approval.request`. `turnId` is the request frame's id (the chat
+   * turn that is waiting); the engine rejects an answer from the wrong turn.
+   */
+  sendApprovalResponse(
+    turnId: string | undefined,
+    approvalId: string,
+    decision: "approve" | "approve_always" | "deny",
+  ): void {
+    this.send({
+      v: FRAME_VERSION,
+      type: "tool.approval.response",
+      id: turnId,
+      data: { approval_id: approvalId, decision },
+    });
+  }
+
   cancelChat(turnId?: string): void {
     const frame: WSFrame = {
       v: FRAME_VERSION,

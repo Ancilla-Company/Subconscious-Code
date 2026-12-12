@@ -34,7 +34,7 @@ import {
 } from "./client";
 import type { RuntimeInfo } from "./types";
 import type { ExecutionProfile } from "../env/types";
-import type { ToolCallFrame } from "../tools/types";
+import type { ClientToolRequestFrame } from "../tools/types";
 
 // -----------------------------------------------------------------------------
 // Test doubles
@@ -53,11 +53,11 @@ const FRAME_VERSION = 1;
  */
 class FakeToolCallRouter implements ToolCallRouter {
   public sendRegistrationCalls = 0;
-  public readonly handledCalls: ToolCallFrame[] = [];
+  public readonly handledCalls: ClientToolRequestFrame[] = [];
 
   public constructor(private readonly client: EngineClient) {}
 
-  public handleCall(frame: ToolCallFrame): void {
+  public handleRequest(frame: ClientToolRequestFrame): void {
     this.handledCalls.push(frame);
   }
 
@@ -69,7 +69,7 @@ class FakeToolCallRouter implements ToolCallRouter {
       this.client.send({
         v: FRAME_VERSION,
         type: "tool.register",
-        data: { tools: [] },
+        data: { group: "vscode", title: "VS Code", tools: [] },
       });
     }
   }
@@ -343,18 +343,28 @@ describe("EngineClient RPC lifecycle (integration)", () => {
     );
   });
 
-  it("routes inbound tool.call frames to the attached router (R3.1)", async () => {
+  it("routes inbound client.tool.request frames to the attached router (R3.1)", async () => {
     const socket = await connect(client);
 
-    const call: ToolCallFrame = {
+    const request: ClientToolRequestFrame = {
       v: FRAME_VERSION,
-      type: "tool.call",
-      id: "corr-1",
-      data: { tool: "read_file", input: { path: "a.txt" } },
+      type: "client.tool.request",
+      id: "turn-1",
+      data: { request_id: "req-1", tool_name: "read_file", group: "vscode", arguments: { path: "a.txt" } },
     };
-    socket.fireMessage(JSON.stringify(call));
+    socket.fireMessage(JSON.stringify(request));
 
-    assert.strictEqual(router.handledCalls.length, 1, "the tool.call is routed to the router");
-    assert.deepStrictEqual(router.handledCalls[0], call, "the routed frame is delivered unchanged");
+    assert.strictEqual(router.handledCalls.length, 1, "the request is routed to the router");
+    assert.deepStrictEqual(router.handledCalls[0], request, "the routed frame is delivered unchanged");
+  });
+
+  it("names itself in client.hello so the engine can tell windows apart", async () => {
+    client.setClientName("VS Code (my-project)");
+    const socket = await connect(client);
+
+    const hello = socket.sentFrames().find((f) => f.type === "client.hello");
+    assert.ok(hello, "a client.hello frame is sent");
+    assert.strictEqual((hello.data as { clientName?: string }).clientName, "VS Code (my-project)");
+    assert.ok(socket.url.includes("client_name=VS+Code+%28my-project%29"), "the name is also in the query");
   });
 });

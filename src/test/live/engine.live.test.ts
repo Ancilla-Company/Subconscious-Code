@@ -231,13 +231,11 @@ describe("live: Subconscious Code against a real engine", function () {
       assert.match(String((reply.data as { error?: string }).error ?? ""), /tool\.register rejected/);
     });
 
-    it("FINDING: the extension's own tool.register frame uses the legacy contract the engine does not list", async () => {
-      // Bug class: contract drift. The extension's ToolHost registers `{tools:[{id,description,inputSchema}]}`
-      // (no `group`, camelCase `inputSchema`, answered via `tool.call`/`tool.result`). The engine only treats
-      // `{group,title,tools[].input_schema}` as client-defined tools (answered via `client.tool.request` /
-      // `client.tool.result`); a payload without group/input_schema is the legacy DESKTOP-UI registration and
-      // everything except its built-in UI tool names is silently dropped. This test pins the CURRENT behaviour
-      // using the real registry/host/client; when the extension is migrated, flip the final assertion.
+    it("(e2) the extension's own registration is listed in the engine tool catalog", async () => {
+      // Regression for contract drift: the extension used to register `{tools:[{id,inputSchema}]}` with
+      // no group, which the engine silently dropped as a legacy UI registration, so none of the coding
+      // tools reached the model. The real registry + host + client must now produce a registration the
+      // engine lists (group `vscode`), and an empty MCP group must be accepted without an error.
       const w = openWindow();
       const registry = new ToolRegistry(w.configStore);
       const host = new ToolHost({
@@ -249,40 +247,33 @@ describe("live: Subconscious Code against a real engine", function () {
         },
       });
       try {
-        const before = await engineRest<{ builtin: Record<string, unknown[]> }>(stack, "/tools/catalog");
         const frame = host.buildRegistrationFrame();
-        const data = frame.data as unknown as Record<string, unknown>;
-        assert.strictEqual(data.group, undefined, "the extension frame has no `group`");
-        assert.ok((data.tools as Record<string, unknown>[]).length > 0, "the extension advertises its coding tools");
-        assert.ok(!("input_schema" in (data.tools as Record<string, unknown>[])[0]), "the extension frame uses camelCase inputSchema");
+        const advertised = frame.data.tools.map((t) => t.id);
+        assert.ok(advertised.length > 0, "the extension advertises its coding tools");
 
         w.client.attachToolHost(host, registry.onDidChange); // the production wiring: registers on every connect
         const errors: WSFrame[] = [];
         w.client.on("event", (f: WSFrame) => f.type === "error" && errors.push(f));
         await w.client.connect();
-        await sleep(1500);
-        const after = await engineRest<{ builtin: Record<string, unknown[]> }>(stack, "/tools/catalog");
-        const ids = new Set((data.tools as { id: string }[]).map((t) => t.id));
-        const listed = Object.values(after.builtin).flat().filter((t) => ids.has((t as { name?: string }).name ?? ""));
-        assert.deepStrictEqual(errors, [], "the engine does not even report an error for the legacy frame");
-        assert.deepStrictEqual(Object.keys(after.builtin).sort(), Object.keys(before.builtin).sort(), "no group appeared");
-        assert.strictEqual(listed.length, 0, "FINDING: none of the extension's coding tools is visible to the engine/model");
+        const listed = await waitFor(async () => {
+          const c = await engineRest<{ builtin: Record<string, { name: string }[]> }>(stack, "/tools/catalog");
+          return c.builtin.vscode?.map((t) => t.name);
+        }, "tools catalog lists the extension's vscode group");
+        assert.deepStrictEqual([...listed].sort(), [...advertised].sort(), "every advertised tool is listed");
+        await sleep(500);
+        assert.deepStrictEqual(errors, [], "the engine accepted both the built-in and the MCP group frames");
       } finally {
         registry.dispose();
       }
     });
 
     it.skip("(f) a client.tool.request from the engine is answered with client.tool.result by the extension", () => {
-      // Not runnable end to end, for two reasons (see the final report):
-      //  1. Only the model can make the engine send `client.tool.request`, and the dev Echo model cannot
-      //     call tools (the Python tier invokes the session's request hook directly, which is not possible
-      //     from outside the engine process).
-      //  2. EngineClient only routes the legacy `tool.call` frame to ToolHost.handleCall; it has no handler
-      //     for `client.tool.request`, so such a request would be ignored (emitted as an "event" only).
-      // Enable once the extension speaks the group/`client.tool.request` contract and a tool-calling test
-      // model (or an engine test hook) exists.
-    });
-  });
+      // Only the model can make the engine send `client.tool.request`, and the dev Echo model cannot call
+      // tools, so this cannot be driven end to end from outside the engine process. The extension side is
+      // covered by host.clientToolRequest.test.ts (request in, client.tool.result out on the same turn id)
+      // and client.rpcLifecycle.test.ts (the client routes the frame to the host). Enable once a
+      // tool-calling test model (or an engine test hook) exists.
+    });  });
 
   it("(g) a dropped socket is re-established by the extension without a rejection loop", async () => {
     // Bug class: after the connection is cut (engine restart, network change) the client re-presents

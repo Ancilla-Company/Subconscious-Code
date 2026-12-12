@@ -5,6 +5,13 @@ import * as http from "http";
 import { spawn } from "child_process";
 import * as vscode from "vscode";
 import { RuntimeInfo } from "./types";
+import {
+  ENGINE_STARTUP_TIMEOUT_MS,
+  engineStartArguments,
+  needsShell,
+  resolveEngineCommand,
+  tryAcquireLaunchLock,
+} from "./engineLaunch";
 
 const RUNTIME_FILE = "runtime.json";
 
@@ -115,45 +122,101 @@ async function findRunningEngine(): Promise<RuntimeInfo | undefined> {
   return undefined;
 }
 
-/** Spawn the engine as a detached background process. */
-function spawnEngine(): void {
-  const cfg = vscode.workspace.getConfiguration("subconscious");
-  const command = cfg.get<string>("engineCommand") || "subconscious";
-  const dev = cfg.get<boolean>("dev") ?? false;
-  const args = dev ? ["--dev", "engine"] : ["engine"];
-  log(`starting engine: ${command} ${args.join(" ")}`);
-  const child = spawn(command, args, {
-    detached: true,
-    stdio: "ignore",
-    shell: process.platform === "win32",
-  });
-  child.unref();
+/** Failure to start the engine process at all (as opposed to it starting slowly). */
+interface SpawnFailure {
+  error?: Error;
 }
 
 /**
- * Return a reachable engine's RuntimeInfo. If none is running and
- * autoStartEngine is enabled, spawn one and wait for it to come up.
+ * Start the engine the way the desktop app does: the tray engine as a detached
+ * background service (`subconscious start --detached`). Returns a handle whose `error`
+ * is set if the process could not be started (e.g. the command is not installed).
  */
-export async function discoverEngine(timeoutMs = 20000): Promise<RuntimeInfo> {
-  const existing = await findRunningEngine();
-  if (existing) {
-    return existing;
-  }
-
+function spawnEngine(): SpawnFailure {
   const cfg = vscode.workspace.getConfiguration("subconscious");
-  if (!(cfg.get<boolean>("autoStartEngine") ?? true)) {
-    throw new Error("Subconscious engine is not running and auto-start is disabled.");
+  const command = resolveEngineCommand(cfg.get<string>("engineCommand"));
+  const dev = cfg.get<boolean>("dev") ?? false;
+  const dataDir = (cfg.get<string>("dataDir") || "").trim();
+  const args = engineStartArguments({ dev, dataDir });
+  log(`starting engine: ${command} ${args.join(" ")}`);
+  const failure: SpawnFailure = {};
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      shell: needsShell(command),
+    });
+    child.on("error", (error) => {
+      failure.error = error;
+      log(`could not start engine: ${error.message}`);
+    });
+    child.unref();
+  } catch (error) {
+    failure.error = error instanceof Error ? error : new Error(String(error));
+    log(`could not start engine: ${failure.error.message}`);
   }
+  return failure;
+}
 
-  spawnEngine();
-
-  const deadline = Date.now() + timeoutMs;
+/** Poll until a reachable engine appears, a spawn failure is reported, or time runs out. */
+async function waitForEngine(
+  deadline: number,
+  failure: SpawnFailure | undefined,
+): Promise<RuntimeInfo | undefined> {
   while (Date.now() < deadline) {
     await sleep(500);
     const info = await findRunningEngine();
     if (info) {
       return info;
     }
+    if (failure?.error) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Return a reachable engine's RuntimeInfo. If none is running and autoStartEngine is
+ * enabled, start one (under a cross-process lock, so several IDE windows opening
+ * together launch a single engine) and wait for it to come up.
+ */
+export async function discoverEngine(
+  options: { timeoutMs?: number; autoStart?: boolean } = {},
+): Promise<RuntimeInfo> {
+  const timeoutMs = options.timeoutMs ?? ENGINE_STARTUP_TIMEOUT_MS;
+  const existing = await findRunningEngine();
+  if (existing) {
+    return existing;
+  }
+
+  const cfg = vscode.workspace.getConfiguration("subconscious");
+  if (options.autoStart === false || !(cfg.get<boolean>("autoStartEngine") ?? true)) {
+    throw new Error("Subconscious engine is not running and auto-start is disabled.");
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  const lock = tryAcquireLaunchLock(resolveDataDir());
+  let failure: SpawnFailure | undefined;
+  try {
+    if (lock) {
+      failure = spawnEngine();
+    } else {
+      log("another window is starting the engine; waiting for it");
+    }
+    const info = await waitForEngine(deadline, failure);
+    if (info) {
+      return info;
+    }
+  } finally {
+    lock?.release();
+  }
+  if (failure?.error) {
+    throw new Error(
+      `Could not start the Subconscious engine (${failure.error.message}). ` +
+        `Install Subconscious or set "subconscious.engineCommand".`,
+    );
   }
   throw new Error("Timed out waiting for the Subconscious engine to start.");
 }

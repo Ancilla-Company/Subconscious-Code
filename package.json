@@ -15,7 +15,9 @@
     "Other",
     "Chat"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "viewsContainers": {
@@ -115,12 +117,12 @@
         "subconscious.autoStartEngine": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically start the Subconscious engine if it isn't already running."
+          "description": "Start the Subconscious engine (tray service, like the desktop app) when the IDE opens and it isn't already running."
         },
         "subconscious.engineCommand": {
           "type": "string",
           "default": "subconscious",
-          "description": "Command used to launch the Subconscious engine (must be on PATH)."
+          "description": "Command used to launch the engine as '<command> start --detached'. Defaults to 'subconscious' on PATH; the SUBCONSCIOUS_ENGINE_EXE environment variable overrides it."
         },
         "subconscious.dev": {
           "type": "boolean",

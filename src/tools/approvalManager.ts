@@ -179,6 +179,7 @@ export class ApprovalManager {
 
   private currentMode: AutonomyMode;
   private allowlist: TerminalAllowlist | undefined;
+  private engineApproval: ((toolId: string, input: unknown) => boolean) | undefined;
 
   /** Tool ids granted "allow for this session"; cleared only by disposal/restart. */
   private readonly sessionGrants = new Set<string>();
@@ -217,6 +218,15 @@ export class ApprovalManager {
   }
 
   /**
+   * Supply a check for approvals the user already gave through the engine's own
+   * prompt. When it returns true for a call, `resolve` runs it without asking again.
+   * The check may consume the approval, so `resolve` should be called once per call.
+   */
+  public setEngineApproval(check: ((toolId: string, input: unknown) => boolean) | undefined): void {
+    this.engineApproval = check;
+  }
+
+  /**
    * Record an "allow for this session" grant so subsequent invocations of `toolId`
    * resolve without confirmation for the remainder of the session (Requirement 5.10).
    */
@@ -239,6 +249,11 @@ export class ApprovalManager {
    *          {@link requestConfirmation} with the returned prompt.
    */
   public resolve(def: ToolDefinition, input: unknown): ApprovalDecision {
+    // The user already approved this exact call in the engine's prompt: don't ask twice.
+    if (this.engineApproval?.(def.id, input) === true) {
+      return { outcome: "auto" };
+    }
+
     // A session grant short-circuits every other rule (Requirement 5.10).
     if (this.sessionGrants.has(def.id)) {
       return { outcome: "auto-session" };

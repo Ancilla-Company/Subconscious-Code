@@ -43,6 +43,8 @@
 import { isToolExecutionError } from "./errors";
 import type { ToolRegistry } from "./registry";
 import type {
+  ClientToolRequestFrame,
+  ClientToolResultFrame,
   CodingTool,
   JSONSchema,
   RegisteredToolDescriptor,
@@ -50,6 +52,7 @@ import type {
   ToolContext,
   ToolDefinition,
   ToolError,
+  ToolOperation,
   ToolRegisterFrame,
   ToolResult,
   ToolResultFrame,
@@ -101,7 +104,7 @@ export function clampTimeoutMs(requested: number | undefined): number {
  * registration attempt can be skipped and retried on the next connection (R2.6).
  */
 export interface ToolFrameTransport {
-  send(frame: ToolRegisterFrame | ToolResultFrame): void;
+  send(frame: ToolRegisterFrame | ToolResultFrame | ClientToolResultFrame): void;
   isOpen(): boolean;
 }
 
@@ -334,6 +337,9 @@ export class ToolHost {
   /** In-flight calls keyed by correlation id, each with its abort controller (R3.8). */
   private readonly inflightControllers = new Map<string, AbortController>();
 
+  /** Engine requests awaiting a reply: request id → the chat turn the reply must echo. */
+  private readonly replyTo = new Map<string, { turnId: string }>();
+
   public constructor(options: ToolHostOptions) {
     this.registry = options.registry;
     this.builtinToolsById = new Map(options.tools.map((tool) => [tool.id, tool]));
@@ -367,14 +373,36 @@ export class ToolHost {
    * (Requirement 2.1–2.3, 2.5). The tool list is empty when no tool is enabled.
    */
   public buildRegistrationFrame(): ToolRegisterFrame {
-    const tools: RegisteredToolDescriptor[] = this.registry
-      .enabledDefinitions()
-      .map((def) => ({
-        id: def.id,
-        description: def.description,
-        inputSchema: def.inputSchema,
-      }));
-    return { v: FRAME_VERSION, type: "tool.register", data: { tools } };
+    return this.groupFrame(BUILTIN_GROUP, BUILTIN_GROUP_TITLE, false);
+  }
+
+  /**
+   * Both registration frames: the built-in group and the MCP group. Each is always
+   * sent, because registering a group with no tools removes it from the engine, which
+   * is how a disabled tool (or a removed MCP server) disappears from the agent.
+   */
+  public buildRegistrationFrames(): ToolRegisterFrame[] {
+    return [
+      this.groupFrame(BUILTIN_GROUP, BUILTIN_GROUP_TITLE, false),
+      this.groupFrame(MCP_GROUP, MCP_GROUP_TITLE, true),
+    ];
+  }
+
+  /** Build one group's registration from the enabled definitions of that origin. */
+  private groupFrame(group: string, title: string, mcp: boolean): ToolRegisterFrame {
+    const enabled = this.registry.enabledDefinitions();
+    const wireIds = assignWireIds(enabled);
+    const tools: RegisteredToolDescriptor[] = [];
+    for (const def of enabled) {
+      if ((def.source === "mcp") !== mcp) {
+        continue;
+      }
+      const descriptor = toDescriptor(def, wireIds.get(def.id) ?? def.id);
+      if (descriptor !== undefined && tools.length < MAX_TOOLS_PER_GROUP) {
+        tools.push(descriptor);
+      }
+    }
+    return { v: FRAME_VERSION, type: "tool.register", data: { group, title, tools } };
   }
 
   /**
@@ -387,7 +415,47 @@ export class ToolHost {
     if (!this.transport.isOpen()) {
       return;
     }
-    this.transport.send(this.buildRegistrationFrame());
+    for (const frame of this.buildRegistrationFrames()) {
+      this.transport.send(frame);
+    }
+  }
+
+  /**
+   * Handle an engine `client.tool.request`: map the wire tool id back to the registry
+   * id, run it through {@link handleCall}, and answer with a `client.tool.result` on
+   * the same turn id. Never throws; every failure is returned to the agent as the
+   * tool's result so the model can decide what to do next.
+   */
+  public async handleRequest(frame: ClientToolRequestFrame): Promise<void> {
+    const requestId = typeof frame?.data?.request_id === "string" ? frame.data.request_id : "";
+    const turnId = typeof frame?.id === "string" ? frame.id : "";
+    const wireName = typeof frame?.data?.tool_name === "string" ? frame.data.tool_name : "";
+    if (requestId.length === 0 || turnId.length === 0 || wireName.length === 0) {
+      return; // Nothing to correlate a reply with; the engine will time the request out.
+    }
+    const registryId = this.registryIdFor(wireName);
+    this.replyTo.set(requestId, { turnId });
+    try {
+      await this.handleCall({
+        v: FRAME_VERSION,
+        type: "tool.call",
+        id: requestId,
+        data: { tool: registryId, input: frame.data.arguments ?? {} },
+      });
+    } finally {
+      this.replyTo.delete(requestId);
+    }
+  }
+
+  /** The registry id behind a wire id (the two differ only for sanitised MCP ids). */
+  private registryIdFor(wireName: string): string {
+    const wireIds = assignWireIds(this.registry.enabledDefinitions());
+    for (const [id, wire] of wireIds) {
+      if (wire === wireName) {
+        return id;
+      }
+    }
+    return wireName;
   }
 
   /**
@@ -585,6 +653,11 @@ export class ToolHost {
 
   /** Send a `tool.result` frame echoing the originating correlation id (R3.2, R3.9). */
   private sendResult(correlationId: string, result: ToolResult): void {
+    const reply = this.replyTo.get(correlationId);
+    if (reply !== undefined) {
+      this.transport.send(toClientToolResult(reply.turnId, correlationId, result));
+      return;
+    }
     const frame: ToolResultFrame = {
       v: FRAME_VERSION,
       type: "tool.result",
@@ -602,4 +675,130 @@ function toToolError(cause: unknown): ToolError {
   }
   const message = cause instanceof Error ? cause.message : String(cause);
   return { kind: "execution", message };
+}
+
+// -----------------------------------------------------------------------------
+// Engine wire format: groups, ids, operations, results
+// -----------------------------------------------------------------------------
+
+/** Group the built-in coding tools register under; the agent sees `vscode__<tool>`. */
+export const BUILTIN_GROUP = "vscode";
+const BUILTIN_GROUP_TITLE = "VS Code";
+
+/** Group for tools discovered from MCP servers hosted by the extension. */
+export const MCP_GROUP = "vscode_mcp";
+const MCP_GROUP_TITLE = "VS Code MCP servers";
+
+/** The engine accepts at most this many tools per group. */
+const MAX_TOOLS_PER_GROUP = 64;
+/** The engine rejects a tool whose input schema is larger than this. */
+const MAX_SCHEMA_BYTES = 32 * 1024;
+/** The engine rejects a tool description longer than this. */
+const MAX_DESCRIPTION_CHARS = 2000;
+/** The engine's tool id pattern allows at most this many characters. */
+const MAX_WIRE_ID_CHARS = 64;
+
+/** Engine-side operation for each mutating built-in tool; anything else is `update`. */
+const OPERATION_BY_TOOL_ID: Readonly<Record<string, ToolOperation>> = {
+  create_file: "create",
+  edit_file: "update",
+  run_terminal: "execute",
+  run_tests: "execute",
+  run_task: "execute",
+  start_debug: "execute",
+};
+
+/** The operation class the engine's approval settings apply to for `def`. */
+export function operationOf(def: ToolDefinition): ToolOperation {
+  if (def.classification === "read-only") {
+    return "read";
+  }
+  if (def.source === "mcp") {
+    return "execute";
+  }
+  return OPERATION_BY_TOOL_ID[def.id] ?? "update";
+}
+
+/**
+ * Map each registry id to a wire id that satisfies the engine's id pattern
+ * (`^[A-Za-z][A-Za-z0-9_.\-]{0,63}$`). A single non-conforming id (an MCP tool named
+ * with spaces, say) would otherwise make the engine reject the entire group. Built-in
+ * ids are already valid and pass through unchanged; the mapping is deterministic in
+ * definition order so it can be recomputed to resolve an incoming request.
+ */
+export function assignWireIds(defs: readonly ToolDefinition[]): Map<string, string> {
+  const used = new Set<string>();
+  const out = new Map<string, string>();
+  for (const def of defs) {
+    let base = def.id.replace(/[^A-Za-z0-9_.-]/g, "_");
+    if (!/^[A-Za-z]/.test(base)) {
+      base = `t${base}`;
+    }
+    base = base.slice(0, MAX_WIRE_ID_CHARS);
+    let candidate = base;
+    for (let n = 2; used.has(candidate); n += 1) {
+      const suffix = `_${n}`;
+      candidate = `${base.slice(0, MAX_WIRE_ID_CHARS - suffix.length)}${suffix}`;
+    }
+    used.add(candidate);
+    out.set(def.id, candidate);
+  }
+  return out;
+}
+
+/** Build the engine descriptor for `def`, or `undefined` when the engine would reject it. */
+function toDescriptor(def: ToolDefinition, wireId: string): RegisteredToolDescriptor | undefined {
+  const schema: JSONSchema = { ...def.inputSchema, type: "object" };
+  if (Buffer.byteLength(JSON.stringify(schema), "utf8") > MAX_SCHEMA_BYTES) {
+    return undefined;
+  }
+  const operation = operationOf(def);
+  return {
+    id: wireId,
+    description: def.description.slice(0, MAX_DESCRIPTION_CHARS),
+    input_schema: schema,
+    operation,
+    read_only: operation === "read",
+  };
+}
+
+/**
+ * Convert a tool result into the engine's `client.tool.result`. A failure becomes an
+ * error string that the agent reads as the tool's result; it never ends the turn.
+ */
+export function toClientToolResult(
+  turnId: string,
+  requestId: string,
+  result: ToolResult,
+): ClientToolResultFrame {
+  if (result.ok) {
+    const { content, truncated, data } = result.output;
+    const plain = truncated !== true && data === undefined;
+    return {
+      v: FRAME_VERSION,
+      type: "client.tool.result",
+      id: turnId,
+      data: {
+        request_id: requestId,
+        ok: true,
+        result: plain
+          ? content
+          : { content, ...(truncated === true ? { truncated } : {}), ...(data ? { data } : {}) },
+      },
+    };
+  }
+  const { kind, message, field, segment } = result.error;
+  const detail = [field ? `field: ${field}` : "", segment ? `segment: ${segment}` : ""]
+    .filter((part) => part.length > 0)
+    .join(", ");
+  return {
+    v: FRAME_VERSION,
+    type: "client.tool.result",
+    id: turnId,
+    data: {
+      request_id: requestId,
+      ok: false,
+      error: `${kind}: ${message}${detail ? ` (${detail})` : ""}`,
+    },
+  };
 }

@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { EngineClient } from "../engine/client";
 import { WSFrame } from "../engine/types";
+import { normalizeMessageEvent } from "../engine/eventShapes";
 import type { ToolEvent } from "../tools/host";
 import {
   ContextMentionService,
@@ -49,6 +50,12 @@ export class ChatPanel implements vscode.WebviewViewProvider {
    * Set by the ToolHost when it creates the VsCodeConfirmationUI.
    */
   public confirmationResponseHandler?: (requestId: string, outcome: ConfirmationOutcome) => void;
+
+  /**
+   * Receives the engine's `tool.approval.request` frames. Set by the extension, which
+   * shows the confirmation card and replies to the engine.
+   */
+  public engineApprovalHandler?: (frame: WSFrame) => void;
 
   /**
    * Pending in-chat "apply this edit?" dialogues (from `edit_file`'s diff review),
@@ -395,10 +402,25 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   // ── Engine → extension → webview ───────────────────────────────────────────────
   private onEngineEvent(frame: WSFrame): void {
     switch (frame.type) {
-      case "message.created":
-        if (frame.data?.thread_uuid === this.currentThread) {
-          this.post({ type: "message", message: frame.data });
+      case "message.created": {
+        // The engine publishes camelCase (`messageId`, `threadId`); older engines sent
+        // the REST shape (`uuid`, `thread_uuid`). The webview renders the REST shape.
+        const message = normalizeMessageEvent(frame.data);
+        if (message !== undefined && message.thread_uuid === this.currentThread) {
+          this.post({ type: "message", message });
         }
+        break;
+      }
+      case "tool.approval.request":
+        // The engine needs a human decision for a tool call this client is driving.
+        this.engineApprovalHandler?.(frame);
+        break;
+      case "chat.cancelled":
+        // A stopped turn ends with `chat.cancelled` (not `chat.done`); return the UI to idle.
+        if (this.belongsToOpenThread(frame)) {
+          this.post({ type: "done", id: frame.id, cancelled: true });
+        }
+        this.clearActiveTurn(frame.id);
         break;
       case "chat.delta":
         if (this.belongsToOpenThread(frame)) {
@@ -430,11 +452,15 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         this.clearActiveTurn(frame.id);
         break;
       case "thread.created":
-      case "thread.updated":
-        if (this.currentWorkspace && frame.data?.workspace_uuid === this.currentWorkspace) {
+      case "thread.updated": {
+        // `workspaceId` is sent on creation only; an update names just the thread, so
+        // refresh whenever the thread could belong to the open workspace.
+        const workspace = frame.data?.workspaceId ?? frame.data?.workspace_uuid;
+        if (this.currentWorkspace && (workspace === undefined || workspace === this.currentWorkspace)) {
           void this.loadThreads(this.currentWorkspace);
         }
         break;
+      }
     }
   }
 
@@ -570,9 +596,9 @@ const MENTION_CATEGORIES = MENTION_CATEGORY_LABELS.map((entry) => ({
 }));
 
 /**
- * Narrow the webview-supplied context blocks to a clean `string[]` for the
- * `chat.send` frame's `context_blocks` field. The engine prompts the model with
- * these ahead of the user's message but persists only the message itself, so
+ * Narrow the webview-supplied context blocks to a clean `string[]`. They are packed
+ * into the `chat.send` frame's `file_context` attachment (see `engine/fileContext`):
+ * the engine prompts the model with them but persists only the message itself, so
  * attached file contents never appear in the chat transcript.
  */
 function normalizeContextBlocks(contextBlocks: unknown): string[] {
